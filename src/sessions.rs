@@ -668,6 +668,10 @@ pub struct ExtractStats {
 struct ParsedSession {
     session_id: String,
     namespace: String,
+    /// The Hermes `profile` this session ran under (e.g. "rosie"), when the
+    /// source document carries one. Drives the source namespace so each
+    /// profile's work lands in its own namespace on the shared graph.
+    profile: Option<String>,
     cwd: String,
     git_branch: Option<String>,
     is_sidechain_overall: bool,
@@ -1251,7 +1255,14 @@ fn parse_hermes_session_doc(doc: &serde_json::Value, path: &Path) -> ParsedSessi
     let workspace = ext_string(doc, "workspace")
         .or_else(|| ext_string(doc, "created_workspace"))
         .unwrap_or_default();
-    let namespace = if workspace.is_empty() {
+    // Prefer the Hermes `profile` as the source namespace so each profile's
+    // work lands in its own bucket on the shared graph. Fall back to the
+    // workspace-derived namespace when no profile is present.
+    let profile = ext_string(doc, "profile")
+        .and_then(|p| crate::claude::sanitize_topic_label(Some(&p)));
+    let namespace = if let Some(ref p) = profile {
+        p.clone()
+    } else if workspace.is_empty() {
         "global".to_string()
     } else {
         namespace_for_path(Path::new(&workspace))
@@ -1268,6 +1279,7 @@ fn parse_hermes_session_doc(doc: &serde_json::Value, path: &Path) -> ParsedSessi
     let mut parsed = ParsedSession {
         session_id: session_id.clone(),
         namespace,
+        profile,
         cwd: workspace.clone(),
         git_branch: ext_string(doc, "worktree_branch"),
         is_sidechain_overall: false,
@@ -3109,6 +3121,72 @@ mod enrichment_tests {
         let path = write_hermes_fixture(&root, "sess_hermes_2", workspace.to_str().unwrap());
         let parsed = parse_hermes_session(&path).expect("parse");
         assert_eq!(parsed.namespace, "reserve-padel");
+
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn hermes_namespace_prefers_profile_over_workspace_leaf() {
+        // A session run from ~/workspace (leaf "workspace") under profile
+        // "rosie" must land in namespace "rosie", not the workspace leaf.
+        let root = scratch_dir("hermes-ns-profile");
+        let workspace = root.join("workspace");
+        std::fs::create_dir_all(&workspace).expect("create workspace");
+        let path = write_hermes_fixture(&root, "sess_profile", workspace.to_str().unwrap());
+        // Inject the Hermes `profile` field into the on-disk document.
+        let mut doc: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).expect("read"))
+                .expect("parse fixture");
+        doc["profile"] = serde_json::json!("rosie");
+        std::fs::write(&path, serde_json::to_string(&doc).expect("serialize")).expect("write");
+
+        let parsed = parse_hermes_session(&path).expect("parse");
+        assert_eq!(parsed.namespace, "rosie");
+        assert_eq!(parsed.profile.as_deref(), Some("rosie"));
+        // Workspace/cwd is unchanged — only the source namespace is profile-driven.
+        assert_eq!(parsed.cwd, workspace.to_str().unwrap());
+
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn hermes_namespace_falls_back_to_workspace_when_profile_absent() {
+        // No `profile` field -> keep the legacy workspace-leaf-derived namespace.
+        let root = scratch_dir("hermes-ns-noprofile");
+        let workspace = root.join("myproj");
+        std::fs::create_dir_all(&workspace).expect("create workspace");
+        let path = write_hermes_fixture(&root, "sess_noprofile", workspace.to_str().unwrap());
+
+        // Sanity: the fixture writes no `profile` key.
+        let doc: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).expect("read"))
+                .expect("parse fixture");
+        assert!(doc.get("profile").is_none());
+
+        let parsed = parse_hermes_session(&path).expect("parse");
+        assert_eq!(parsed.namespace, "myproj");
+        assert_eq!(parsed.profile, None);
+
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn hermes_namespace_falls_back_when_profile_empty() {
+        // An empty/whitespace `profile` must not override the workspace-derived
+        // namespace.
+        let root = scratch_dir("hermes-ns-emptyprofile");
+        let workspace = root.join("myproj");
+        std::fs::create_dir_all(&workspace).expect("create workspace");
+        let path = write_hermes_fixture(&root, "sess_emptyprofile", workspace.to_str().unwrap());
+        let mut doc: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).expect("read"))
+                .expect("parse fixture");
+        doc["profile"] = serde_json::json!("   ");
+        std::fs::write(&path, serde_json::to_string(&doc).expect("serialize")).expect("write");
+
+        let parsed = parse_hermes_session(&path).expect("parse");
+        assert_eq!(parsed.namespace, "myproj");
+        assert_eq!(parsed.profile, None);
 
         std::fs::remove_dir_all(&root).ok();
     }
