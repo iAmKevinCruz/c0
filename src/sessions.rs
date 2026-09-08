@@ -1799,6 +1799,498 @@ pub async fn import_hermes_sessions(force: bool) -> Result<ExtractStats> {
     Ok(stats)
 }
 
+// ---------------------------------------------------------------------------
+// Hermes `state.db` (SQLite) source adapter.
+//
+// Ingests Hermes agent session stores directly from their SQLite database
+// (`state.db`) rather than the exported webui JSON. Reuses the shared parse
+// helpers (`hermes_timestamp`, `hermes_content_text`, `hermes_tool_call`,
+// `safe_truncate`) and the shared graph writer (`write_parsed_session`) so both
+// adapters produce identical graph shapes. Read-only throughout: opened with
+// `SQLITE_OPEN_READ_ONLY`, and only the base `messages`/`sessions` tables are
+// touched (never the FTS shadow tables).
+// ---------------------------------------------------------------------------
+#[cfg(feature = "sessions")]
+const HERMES_DB_MESSAGE_QUERY: &str = "SELECT id, role, content, tool_calls, tool_name, \
+     reasoning, reasoning_content, timestamp, token_count \
+     FROM messages \
+     WHERE session_id = ?1 AND active = 1 AND \"_compressed_summary\" = 0 \
+     AND role <> 'session_meta' \
+     ORDER BY timestamp, id";
+
+/// One row of the Hermes `sessions` table, limited to the columns the adapter
+/// reads.
+#[cfg(feature = "sessions")]
+#[derive(Debug, Clone)]
+struct HermesDbSessionRow {
+    id: String,
+    source: String,
+    cwd: Option<String>,
+    git_branch: Option<String>,
+    started_at: f64,
+    last_activity_at: Option<f64>,
+    title: Option<String>,
+    model: Option<String>,
+    message_count: Option<i64>,
+}
+
+/// One row of the Hermes `messages` table, limited to the columns the adapter
+/// reads.
+#[cfg(feature = "sessions")]
+#[derive(Debug, Clone)]
+struct HermesDbMessageRow {
+    id: i64,
+    role: String,
+    content: Option<String>,
+    tool_calls: Option<String>,
+    reasoning: Option<String>,
+    reasoning_content: Option<String>,
+    timestamp: f64,
+    token_count: Option<i64>,
+}
+
+/// The filesystem root under which Hermes stores its SQLite session databases.
+/// Honours the `[sessions] hermes_db_root` override, else `~/.hermes`.
+#[cfg(feature = "sessions")]
+fn get_hermes_db_root(settings: &config::SessionsSettings) -> PathBuf {
+    settings.hermes_db_root.clone().unwrap_or_else(|| {
+        dirs::home_dir()
+            .unwrap_or_else(|| PathBuf::from("."))
+            .join(".hermes")
+    })
+}
+
+/// Derive the ingest namespace for a Hermes `state.db` from its path alone:
+/// `.../profiles/<name>/state.db` → `<name>`, a bare `<root>/state.db` →
+/// `"default"`. The profile name is run through the same topic sanitizer the
+/// JSON adapter uses so both harnesses resolve profile namespaces identically.
+#[cfg(feature = "sessions")]
+fn namespace_for_db_path(db_path: &Path) -> String {
+    if let Some(profile_dir) = db_path.parent()
+        && let Some(grandparent) = profile_dir.parent()
+        && grandparent.file_name().and_then(|n| n.to_str()) == Some("profiles")
+        && let Some(name) = profile_dir.file_name().and_then(|n| n.to_str())
+    {
+        return crate::claude::sanitize_topic_label(Some(name))
+            .unwrap_or_else(|| name.to_string());
+    }
+    "default".to_string()
+}
+
+/// Discover every ingestable Hermes `state.db` under `root`: the default
+/// profile's `root/state.db` (namespace `"default"`) plus each
+/// `root/profiles/<name>/state.db` (namespace `<name>`), FILTERED to the
+/// configured `allowed_profiles` allow-list. A profile absent from the
+/// allow-list is never returned, so it can never be ingested.
+#[cfg(feature = "sessions")]
+fn discover_hermes_dbs(root: &Path, allowed_profiles: &[String]) -> Vec<(PathBuf, String)> {
+    let mut out = Vec::new();
+
+    let default_db = root.join("state.db");
+    if default_db.exists() && allowed_profiles.iter().any(|p| p == "default") {
+        out.push((default_db, "default".to_string()));
+    }
+
+    let profiles_dir = root.join("profiles");
+    if let Ok(entries) = std::fs::read_dir(&profiles_dir) {
+        let mut profile_dbs: Vec<(PathBuf, String)> = entries
+            .filter_map(std::result::Result::ok)
+            .filter(|e| e.file_type().map(|ft| ft.is_dir()).unwrap_or(false))
+            .filter_map(|e| {
+                let name = e.file_name().to_str()?.to_string();
+                let db = e.path().join("state.db");
+                let ns = namespace_for_db_path(&db);
+                // Allow-list may name either the raw profile dir or its
+                // sanitized namespace; accept a match on either.
+                if !allowed_profiles.iter().any(|p| p == &name || p == &ns) {
+                    return None;
+                }
+                if db.exists() { Some((db, ns)) } else { None }
+            })
+            .collect();
+        profile_dbs.sort_by(|a, b| a.1.cmp(&b.1));
+        out.extend(profile_dbs);
+    }
+
+    out
+}
+
+/// Open a Hermes `state.db` strictly read-only. Never mutates the live store.
+#[cfg(feature = "sessions")]
+fn open_hermes_db_readonly(path: &Path) -> Result<rusqlite::Connection> {
+    let conn = rusqlite::Connection::open_with_flags(
+        path,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )?;
+    Ok(conn)
+}
+
+/// Convert a Hermes epoch-seconds float into the RFC3339 string c0's Turn model
+/// expects, via the shared `hermes_timestamp` helper.
+#[cfg(feature = "sessions")]
+fn hermes_db_timestamp(secs: f64) -> String {
+    hermes_timestamp(Some(&serde_json::json!(secs)))
+}
+
+/// Pull the plain-text body out of a `messages.content` cell. Usually plain
+/// text, but tolerate a JSON array of `{type:"text",text}` blocks by
+/// delegating to the shared `hermes_content_text` helper.
+#[cfg(feature = "sessions")]
+fn hermes_db_content_text(content: Option<&str>) -> String {
+    let Some(c) = content else {
+        return String::new();
+    };
+    if let Ok(v @ serde_json::Value::Array(_)) = serde_json::from_str::<serde_json::Value>(c) {
+        return hermes_content_text(Some(&v));
+    }
+    c.to_string()
+}
+
+/// Whether `table` has a column named `column`. Used to conditionally apply an
+/// `archived = 0` filter only when the schema carries that column.
+#[cfg(feature = "sessions")]
+fn hermes_db_table_has_column(
+    conn: &rusqlite::Connection,
+    table: &str,
+    column: &str,
+) -> Result<bool> {
+    let mut stmt = conn.prepare(&format!("PRAGMA table_info({table})"))?;
+    let mut rows = stmt.query([])?;
+    while let Some(row) = rows.next()? {
+        let name: String = row.get(1)?;
+        if name == column {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// The current high-watermark for a session: `MAX(messages.id)` over ALL of its
+/// rows. `messages.id` is a monotonic AUTOINCREMENT rowid, so any newly
+/// appended message strictly increases this value — the basis for incremental
+/// dedup.
+#[cfg(feature = "sessions")]
+fn hermes_db_max_message_id(
+    conn: &rusqlite::Connection,
+    session_id: &str,
+) -> Result<Option<u64>> {
+    let max: Option<i64> = conn.query_row(
+        "SELECT MAX(id) FROM messages WHERE session_id = ?1",
+        [session_id],
+        |row| row.get(0),
+    )?;
+    Ok(max.map(|m| m.max(0) as u64))
+}
+
+/// Whether a session `source` is in the configured ingest allow-list.
+#[cfg(feature = "sessions")]
+fn hermes_db_source_allowed(source: &str, allowed: &[String]) -> bool {
+    allowed.iter().any(|s| s == source)
+}
+
+/// Store-aware skip decision for one session: skip when we have already
+/// ingested up to the current `MAX(id)` and the caller did not force. A `None`
+/// current max (session with no messages) is never skipped on its own merits
+/// but yields no turns anyway.
+#[cfg(feature = "sessions")]
+fn hermes_db_dedupe_skip(
+    stored_max: Option<u64>,
+    current_max: Option<u64>,
+    force: bool,
+) -> bool {
+    !force && current_max.is_some() && stored_max == current_max
+}
+
+/// Read every ingestable row of the `sessions` table (skipping `archived` rows
+/// when that column exists), limited to the columns the adapter needs.
+#[cfg(feature = "sessions")]
+fn read_hermes_db_sessions(conn: &rusqlite::Connection) -> Result<Vec<HermesDbSessionRow>> {
+    let has_archived = hermes_db_table_has_column(conn, "sessions", "archived")?;
+    let sql = if has_archived {
+        "SELECT id, source, cwd, git_branch, started_at, last_activity_at, title, model, \
+         message_count FROM sessions WHERE archived = 0"
+    } else {
+        "SELECT id, source, cwd, git_branch, started_at, last_activity_at, title, model, \
+         message_count FROM sessions"
+    };
+    let mut stmt = conn.prepare(sql)?;
+    let rows = stmt.query_map([], |row| {
+        Ok(HermesDbSessionRow {
+            id: row.get(0)?,
+            source: row.get(1)?,
+            cwd: row.get(2)?,
+            git_branch: row.get(3)?,
+            started_at: row.get(4)?,
+            last_activity_at: row.get(5)?,
+            title: row.get(6)?,
+            model: row.get(7)?,
+            message_count: row.get(8)?,
+        })
+    })?;
+    let mut out = Vec::new();
+    for r in rows {
+        out.push(r?);
+    }
+    Ok(out)
+}
+
+/// Build a `ParsedSession` from one `sessions` row plus its active,
+/// non-summary, non-meta `messages`. Mirrors `parse_hermes_session_doc`, but
+/// keyed off REAL `messages.id` values so `turn_id`s are stable across
+/// re-imports and reply chains stay intact.
+#[cfg(feature = "sessions")]
+fn parse_hermes_db_session(
+    conn: &rusqlite::Connection,
+    session_row: &HermesDbSessionRow,
+    namespace: &str,
+) -> Result<ParsedSession> {
+    let session_id = session_row.id.clone();
+    let cwd = session_row.cwd.clone().unwrap_or_default();
+    let git_branch = session_row.git_branch.clone().filter(|b| !b.is_empty());
+    let created_at = hermes_db_timestamp(session_row.started_at);
+    let ended_at = session_row
+        .last_activity_at
+        .map(hermes_db_timestamp)
+        .filter(|s| !s.is_empty());
+    let title = session_row.title.clone().filter(|t| !t.is_empty());
+
+    let mut parsed = ParsedSession {
+        session_id: session_id.clone(),
+        namespace: namespace.to_string(),
+        profile: None,
+        cwd: cwd.clone(),
+        git_branch: git_branch.clone(),
+        is_sidechain_overall: false,
+        summary: title.clone(),
+        slug: title,
+        created_at,
+        ended_at,
+        ..ParsedSession::default()
+    };
+
+    let mut stmt = conn.prepare(HERMES_DB_MESSAGE_QUERY)?;
+    let rows = stmt.query_map([&session_id], |row| {
+        Ok(HermesDbMessageRow {
+            id: row.get(0)?,
+            role: row.get(1)?,
+            content: row.get(2)?,
+            tool_calls: row.get(3)?,
+            reasoning: row.get(5)?,
+            reasoning_content: row.get(6)?,
+            timestamp: row.get(7)?,
+            token_count: row.get(8)?,
+        })
+    })?;
+
+    let mut first_user_prompt_set = false;
+    let mut prev_turn_id: Option<String> = None;
+    for row in rows {
+        let m = row?;
+        let msg_id = m.id;
+        let role = m.role;
+        let turn_id = format!("{session_id}#m{msg_id}");
+        let text = hermes_db_content_text(m.content.as_deref());
+        let timestamp = hermes_db_timestamp(m.timestamp);
+
+        let mut turn = ParsedTurn {
+            turn_id: turn_id.clone(),
+            role: role.clone(),
+            text: text.clone(),
+            model: if role == "assistant" {
+                session_row.model.clone().filter(|s| !s.is_empty())
+            } else {
+                None
+            },
+            timestamp,
+            parent_turn_id: prev_turn_id.clone(),
+            is_sidechain: false,
+            git_branch: git_branch.clone(),
+            cwd: if cwd.is_empty() {
+                None
+            } else {
+                Some(cwd.clone())
+            },
+            input_tokens: m.token_count,
+            text_chars: text.len() as i64,
+            ..ParsedTurn::default()
+        };
+
+        // Reasoning → reflection. Hermes stores it as `reasoning_content`
+        // (preferred) or `reasoning`, both plain strings.
+        let reasoning = m
+            .reasoning_content
+            .filter(|s| !s.is_empty())
+            .or_else(|| m.reasoning.filter(|s| !s.is_empty()));
+        if let Some(r) = reasoning {
+            turn.thinking_chars += r.len() as i64;
+            turn.reflections.push(ParsedReflection {
+                reflection_id: format!("{turn_id}#r0"),
+                text: r,
+                signature: None,
+            });
+        }
+
+        // Assistant tool calls live in the per-message `tool_calls` JSON blob
+        // (OpenAI shape). Parse and translate each via the shared helper.
+        if let Some(tc_json) = m.tool_calls.as_deref().filter(|s| !s.is_empty())
+            && let Ok(serde_json::Value::Array(tcs)) =
+                serde_json::from_str::<serde_json::Value>(tc_json)
+        {
+            for tc in &tcs {
+                if let Some(parsed_tc) = hermes_tool_call(tc) {
+                    turn.tool_use_count += 1;
+                    if !turn.tool_use_names.iter().any(|n| n == &parsed_tc.name) {
+                        turn.tool_use_names.push(parsed_tc.name.clone());
+                    }
+                    turn.toolcalls.push(parsed_tc);
+                }
+            }
+        }
+
+        if !first_user_prompt_set && role == "user" && !turn.text.is_empty() {
+            let snippet = if turn.text.len() > 4096 {
+                safe_truncate(&turn.text, 4096)
+            } else {
+                &turn.text
+            };
+            parsed.first_prompt = snippet.to_string();
+            first_user_prompt_set = true;
+        }
+
+        prev_turn_id = Some(turn_id);
+        parsed.turns.push(turn);
+    }
+
+    if parsed.first_prompt.is_empty() {
+        parsed.first_prompt = "No prompt".to_string();
+    }
+
+    Ok(parsed)
+}
+
+/// Import Hermes sessions directly from their SQLite `state.db` stores. Mirrors
+/// `import_hermes_sessions`: connect the graph, ensure indexes, load the
+/// incremental turns-state, then for each discovered DB open it read-only,
+/// filter sessions by the configured `allowed_sources`, apply store-aware
+/// dedup (per-session `MAX(messages.id)` watermark), parse, and hand off to the
+/// shared `write_parsed_session` writer.
+#[cfg(feature = "sessions")]
+pub async fn import_hermes_db_sessions(force: bool) -> Result<ExtractStats> {
+    let settings = config::SessionsSettings::load();
+    let root = get_hermes_db_root(&settings);
+    let dbs = discover_hermes_dbs(&root, &settings.allowed_profiles);
+    if dbs.is_empty() {
+        println!("No Hermes state.db found under {}", root.display());
+        return Ok(ExtractStats::default());
+    }
+
+    let semantic_config = config::SemanticConfig::load();
+    let ollama = embeddings::OllamaClient::from_config(&semantic_config);
+    let graph_conn = graph::connect().await?;
+    graph::ensure_turn_indexes(&graph_conn).await?;
+
+    let mut state = load_turns_state();
+    let mut stats = ExtractStats::default();
+
+    println!(
+        "Scanning {} Hermes state.db store(s) under {}",
+        dbs.len(),
+        root.display()
+    );
+
+    use std::io::Write;
+    for (db_path, namespace) in &dbs {
+        let conn = match open_hermes_db_readonly(db_path) {
+            Ok(c) => c,
+            Err(e) => {
+                stats.errors += 1;
+                eprintln!("  open error for {}: {e}", db_path.display());
+                continue;
+            }
+        };
+
+        let session_rows = match read_hermes_db_sessions(&conn) {
+            Ok(r) => r,
+            Err(e) => {
+                stats.errors += 1;
+                eprintln!("  sessions query error for {}: {e}", db_path.display());
+                continue;
+            }
+        };
+
+        let dir_key = format!("hermes-db:{}", db_path.display());
+        let dir_state = state.dirs.entry(dir_key).or_default();
+
+        for session_row in &session_rows {
+            if !hermes_db_source_allowed(&session_row.source, &settings.allowed_sources) {
+                continue;
+            }
+
+            let session_id = session_row.id.clone();
+            let current_max = match hermes_db_max_message_id(&conn, &session_id) {
+                Ok(m) => m,
+                Err(e) => {
+                    stats.errors += 1;
+                    eprintln!("  max-id query error for {session_id}: {e}");
+                    continue;
+                }
+            };
+            let stored_max = dir_state.sessions.get(&session_id).copied();
+
+            if hermes_db_dedupe_skip(stored_max, current_max, force) {
+                stats.sessions_skipped += 1;
+                continue;
+            }
+
+            let parsed = match parse_hermes_db_session(&conn, session_row, namespace) {
+                Ok(p) => p,
+                Err(e) => {
+                    stats.errors += 1;
+                    eprintln!("  parse error for {session_id}: {e}");
+                    continue;
+                }
+            };
+
+            let n_turns = parsed.turns.len();
+            let n_refl: usize = parsed.turns.iter().map(|t| t.reflections.len()).sum();
+            let n_tc: usize = parsed.turns.iter().map(|t| t.toolcalls.len()).sum();
+            let n_msgs = session_row.message_count.unwrap_or(n_turns as i64);
+            print!(
+                "  [{namespace}] {session_id} ({n_msgs} msg) → {n_turns} turn(s), \
+                 {n_refl} refl, {n_tc} tc ... "
+            );
+            std::io::stdout().flush().ok();
+
+            match write_parsed_session(&graph_conn, parsed, ollama.as_ref(), &mut stats).await {
+                Ok(()) => {
+                    stats.sessions_extracted += 1;
+                    if let Some(m) = current_max {
+                        dir_state.sessions.insert(session_id, m);
+                    }
+                    println!("✓");
+                }
+                Err(e) => {
+                    stats.errors += 1;
+                    println!("✗ {e}");
+                }
+            }
+        }
+    }
+
+    save_turns_state(&state)?;
+
+    println!();
+    println!(
+        "Imported {} Hermes state.db session(s) ({} skipped, {} errors)",
+        stats.sessions_extracted, stats.sessions_skipped, stats.errors
+    );
+    println!(
+        "Emitted {} turn(s), {} reflection(s), {} toolcall(s), {} embedding call(s)",
+        stats.turns_emitted, stats.reflections_emitted, stats.toolcalls_emitted, stats.embed_calls
+    );
+    Ok(stats)
+}
+
 pub async fn search_turns(
     query: &str,
     namespaces: &[String],
@@ -3393,5 +3885,406 @@ mod route_namespace_tests {
         );
 
         std::fs::remove_dir_all(&root).ok();
+    }
+}
+
+#[cfg(all(test, feature = "sessions"))]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod hermes_db_tests {
+    use super::*;
+
+    /// Create the minimal `sessions` + `messages` schema the adapter reads,
+    /// mirroring the real Hermes `state.db` columns the adapter touches
+    /// (including `active`, `compacted`, and the quoted `_compressed_summary`).
+    fn create_schema(conn: &rusqlite::Connection) {
+        conn.execute_batch(
+            "CREATE TABLE sessions (
+                id TEXT PRIMARY KEY,
+                source TEXT NOT NULL,
+                cwd TEXT,
+                git_branch TEXT,
+                started_at REAL NOT NULL,
+                last_activity_at REAL,
+                title TEXT,
+                model TEXT,
+                message_count INTEGER DEFAULT 0,
+                archived INTEGER NOT NULL DEFAULT 0
+            );
+            CREATE TABLE messages (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                session_id TEXT NOT NULL,
+                role TEXT NOT NULL,
+                content TEXT,
+                tool_calls TEXT,
+                tool_name TEXT,
+                reasoning TEXT,
+                reasoning_content TEXT,
+                timestamp REAL NOT NULL,
+                token_count INTEGER,
+                active INTEGER NOT NULL DEFAULT 1,
+                compacted INTEGER NOT NULL DEFAULT 0,
+                \"_compressed_summary\" INTEGER NOT NULL DEFAULT 0
+            );",
+        )
+        .expect("create schema");
+    }
+
+    fn insert_session(
+        conn: &rusqlite::Connection,
+        id: &str,
+        source: &str,
+        cwd: &str,
+        model: &str,
+    ) {
+        conn.execute(
+            "INSERT INTO sessions (id, source, cwd, git_branch, started_at, last_activity_at, \
+             title, model, message_count, archived) \
+             VALUES (?1, ?2, ?3, '', 1700000000.0, 1700000500.0, 'Fix the parser', ?4, 6, 0)",
+            rusqlite::params![id, source, cwd, model],
+        )
+        .expect("insert session");
+    }
+
+    /// Insert a message; returns nothing — rows are keyed by AUTOINCREMENT id.
+    #[allow(clippy::too_many_arguments)]
+    fn insert_message(
+        conn: &rusqlite::Connection,
+        session_id: &str,
+        role: &str,
+        content: Option<&str>,
+        tool_calls: Option<&str>,
+        reasoning_content: Option<&str>,
+        ts: f64,
+        active: i64,
+        compacted: i64,
+        compressed_summary: i64,
+    ) {
+        conn.execute(
+            "INSERT INTO messages (session_id, role, content, tool_calls, reasoning_content, \
+             timestamp, token_count, active, compacted, \"_compressed_summary\") \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, 10, ?7, ?8, ?9)",
+            rusqlite::params![
+                session_id,
+                role,
+                content,
+                tool_calls,
+                reasoning_content,
+                ts,
+                active,
+                compacted,
+                compressed_summary
+            ],
+        )
+        .expect("insert message");
+    }
+
+    /// Build a fixture DB: Session A (source=tui) with the full mix of rows,
+    /// and Session B (source=cron) that the default allow-list must exclude.
+    fn build_fixture(conn: &rusqlite::Connection) {
+        create_schema(conn);
+        insert_session(conn, "sessA", "tui", "/home/kevin/proj", "opus-4");
+        insert_session(conn, "sessB", "cron", "/home/kevin/proj", "opus-4");
+
+        // Session A rows, in timestamp order.
+        // 1. user prompt
+        insert_message(
+            conn,
+            "sessA",
+            "user",
+            Some("Please fix the parser bug"),
+            None,
+            None,
+            1700000001.0,
+            1,
+            0,
+            0,
+        );
+        // 2. assistant with a tool_calls JSON (OpenAI shape)
+        let tc = r#"[{"id":"call_1","call_id":"call_1","function":{"name":"terminal","arguments":"{\"command\":\"ls -la\"}"}}]"#;
+        insert_message(
+            conn,
+            "sessA",
+            "assistant",
+            Some("Running a command"),
+            Some(tc),
+            None,
+            1700000002.0,
+            1,
+            0,
+            0,
+        );
+        // 3. assistant with reasoning_content
+        insert_message(
+            conn,
+            "sessA",
+            "assistant",
+            Some("Here is my analysis"),
+            None,
+            Some("Let me think about the root cause carefully"),
+            1700000003.0,
+            1,
+            0,
+            0,
+        );
+        // 4. compacted + inactive row (must be excluded by active=1)
+        insert_message(
+            conn,
+            "sessA",
+            "assistant",
+            Some("old compacted content"),
+            None,
+            None,
+            1700000004.0,
+            0,
+            1,
+            0,
+        );
+        // 5. compressed-summary artifact (active=1 but _compressed_summary=1)
+        insert_message(
+            conn,
+            "sessA",
+            "assistant",
+            Some("summary artifact"),
+            None,
+            None,
+            1700000005.0,
+            1,
+            0,
+            1,
+        );
+        // 6. session_meta row (empty content, must be excluded by role filter)
+        insert_message(
+            conn,
+            "sessA",
+            "session_meta",
+            Some(""),
+            None,
+            None,
+            1700000006.0,
+            1,
+            0,
+            0,
+        );
+
+        // Session B: one user row (only reachable if source filter fails).
+        insert_message(
+            conn,
+            "sessB",
+            "user",
+            Some("cron heartbeat"),
+            None,
+            None,
+            1700000010.0,
+            1,
+            0,
+            0,
+        );
+    }
+
+    fn fixture_db() -> (tempfile::TempDir, PathBuf) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("state.db");
+        {
+            let conn = rusqlite::Connection::open(&path).expect("open rw");
+            build_fixture(&conn);
+        }
+        (dir, path)
+    }
+
+    fn session_row_by_id(conn: &rusqlite::Connection, id: &str) -> HermesDbSessionRow {
+        read_hermes_db_sessions(conn)
+            .expect("read sessions")
+            .into_iter()
+            .find(|s| s.id == id)
+            .expect("session present")
+    }
+
+    // (a) Path → namespace mapping is pure path logic.
+    #[test]
+    fn namespace_for_db_path_maps_profiles_and_default() {
+        let rosie = PathBuf::from("/home/kevin/.hermes/profiles/rosie/state.db");
+        assert_eq!(namespace_for_db_path(&rosie), "rosie");
+
+        let default = PathBuf::from("/home/kevin/.hermes/state.db");
+        assert_eq!(namespace_for_db_path(&default), "default");
+    }
+
+    // (b) Parsing Session A: identity, first_prompt, turn count, tool-call and
+    // reasoning turns are all correct, with compacted/summary/meta excluded.
+    #[test]
+    fn parse_session_a_shapes_turns_correctly() {
+        let (_dir, path) = fixture_db();
+        let conn = open_hermes_db_readonly(&path).expect("open ro");
+        let row = session_row_by_id(&conn, "sessA");
+
+        let parsed = parse_hermes_db_session(&conn, &row, "default").expect("parse A");
+
+        assert_eq!(parsed.session_id, "sessA");
+        assert_eq!(parsed.namespace, "default");
+        assert_eq!(parsed.first_prompt, "Please fix the parser bug");
+        assert_eq!(parsed.cwd, "/home/kevin/proj");
+        // git_branch was empty string → None.
+        assert_eq!(parsed.git_branch, None);
+        assert_eq!(parsed.summary.as_deref(), Some("Fix the parser"));
+
+        // Only the 3 active, non-summary, non-meta rows survive:
+        // user, assistant(tool), assistant(reasoning).
+        assert_eq!(parsed.turns.len(), 3, "compacted+summary+meta excluded");
+
+        // turn_id uses the REAL messages.id.
+        assert_eq!(parsed.turns[0].turn_id, "sessA#m1");
+        assert_eq!(parsed.turns[1].turn_id, "sessA#m2");
+        assert_eq!(parsed.turns[2].turn_id, "sessA#m3");
+
+        // The tool-call turn: exactly one toolcall named "terminal".
+        let tool_turn = &parsed.turns[1];
+        assert_eq!(tool_turn.role, "assistant");
+        assert_eq!(tool_turn.toolcalls.len(), 1);
+        assert_eq!(tool_turn.toolcalls[0].name, "terminal");
+        assert_eq!(tool_turn.tool_use_count, 1);
+        // Assistant turn carries the session model.
+        assert_eq!(tool_turn.model.as_deref(), Some("opus-4"));
+
+        // The reasoning turn yields exactly one reflection.
+        let reasoning_turn = &parsed.turns[2];
+        assert_eq!(reasoning_turn.reflections.len(), 1);
+        assert_eq!(
+            reasoning_turn.reflections[0].text,
+            "Let me think about the root cause carefully"
+        );
+        assert_eq!(reasoning_turn.reflections[0].reflection_id, "sessA#m3#r0");
+
+        // parent chain: m2 → m1, m3 → m2.
+        assert_eq!(parsed.turns[0].parent_turn_id, None);
+        assert_eq!(parsed.turns[1].parent_turn_id.as_deref(), Some("sessA#m1"));
+        assert_eq!(parsed.turns[2].parent_turn_id.as_deref(), Some("sessA#m2"));
+    }
+
+    // (c) Source filtering: a discover+filter pass yields Session A (tui), not
+    // Session B (cron), under the default allow-list.
+    #[test]
+    fn source_filter_admits_tui_excludes_cron() {
+        let (_dir, path) = fixture_db();
+        let conn = open_hermes_db_readonly(&path).expect("open ro");
+        let allowed = config::SessionsSettings::default().allowed_sources;
+
+        let admitted: Vec<String> = read_hermes_db_sessions(&conn)
+            .expect("read sessions")
+            .into_iter()
+            .filter(|s| hermes_db_source_allowed(&s.source, &allowed))
+            .map(|s| s.id)
+            .collect();
+
+        assert_eq!(admitted, vec!["sessA".to_string()]);
+        assert!(hermes_db_source_allowed("tui", &allowed));
+        assert!(!hermes_db_source_allowed("cron", &allowed));
+    }
+
+    // (d) Dedup / watermark: first pass imports A (watermark = MAX(id)); a
+    // second pass with no new rows is skipped; appending one new active
+    // message advances the watermark and un-skips the session. Exercises the
+    // parse + dedup-decision layer directly, with NO Neo4j connection.
+    #[test]
+    fn dedup_watermark_skips_then_reimports_on_new_message() {
+        let (_dir, path) = fixture_db();
+
+        // First pass: nothing stored yet → not skipped, watermark is MAX(id).
+        let first_max = {
+            let conn = open_hermes_db_readonly(&path).expect("open ro");
+            let current = hermes_db_max_message_id(&conn, "sessA")
+                .expect("max id")
+                .expect("has messages");
+            assert!(
+                !hermes_db_dedupe_skip(None, Some(current), false),
+                "a never-seen session must not be skipped"
+            );
+            current
+        };
+        // MAX(id) spans ALL rows (incl. compacted/summary/meta): 6 for sessA.
+        assert_eq!(first_max, 6);
+
+        // Second pass: stored == current → skip (unless forced).
+        {
+            let conn = open_hermes_db_readonly(&path).expect("open ro");
+            let current = hermes_db_max_message_id(&conn, "sessA")
+                .expect("max id")
+                .expect("has messages");
+            assert_eq!(current, first_max);
+            assert!(
+                hermes_db_dedupe_skip(Some(first_max), Some(current), false),
+                "unchanged session must be skipped"
+            );
+            assert!(
+                !hermes_db_dedupe_skip(Some(first_max), Some(current), true),
+                "force must bypass the skip"
+            );
+        }
+
+        // Append one new active message → MAX(id) advances → not skipped.
+        {
+            let rw = rusqlite::Connection::open(&path).expect("open rw");
+            insert_message(
+                &rw,
+                "sessA",
+                "user",
+                Some("a follow-up question"),
+                None,
+                None,
+                1700000007.0,
+                1,
+                0,
+                0,
+            );
+        }
+        {
+            let conn = open_hermes_db_readonly(&path).expect("open ro");
+            let current = hermes_db_max_message_id(&conn, "sessA")
+                .expect("max id")
+                .expect("has messages");
+            assert!(current > first_max, "new row advances the watermark");
+            assert!(
+                !hermes_db_dedupe_skip(Some(first_max), Some(current), false),
+                "a session with a newer message must be re-imported"
+            );
+
+            // Re-parse now surfaces the appended turn (4 active turns).
+            let row = session_row_by_id(&conn, "sessA");
+            let parsed = parse_hermes_db_session(&conn, &row, "default").expect("re-parse");
+            assert_eq!(parsed.turns.len(), 4);
+            // AUTOINCREMENT ids are global: sessA rows are 1-6, sessB's row is
+            // 7, so the appended sessA message lands at id 8.
+            assert_eq!(parsed.turns[3].turn_id, "sessA#m8");
+        }
+    }
+
+    // Discovery honours the allow-list: default profile in, unlisted profile
+    // (rosie) out.
+    #[test]
+    fn discover_honours_profile_allowlist() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path();
+        {
+            let conn = rusqlite::Connection::open(root.join("state.db")).expect("open default");
+            create_schema(&conn);
+        }
+        let rosie_dir = root.join("profiles").join("rosie");
+        std::fs::create_dir_all(&rosie_dir).expect("mk rosie");
+        {
+            let conn = rusqlite::Connection::open(rosie_dir.join("state.db")).expect("open rosie");
+            create_schema(&conn);
+        }
+
+        // Default-only allow-list: only the default DB is discovered.
+        let default_only = vec!["default".to_string()];
+        let found = discover_hermes_dbs(root, &default_only);
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].1, "default");
+
+        // Opt rosie in explicitly: both appear.
+        let with_rosie = vec!["default".to_string(), "rosie".to_string()];
+        let found2 = discover_hermes_dbs(root, &with_rosie);
+        let namespaces: Vec<&str> = found2.iter().map(|(_, ns)| ns.as_str()).collect();
+        assert!(namespaces.contains(&"default"));
+        assert!(namespaces.contains(&"rosie"));
     }
 }

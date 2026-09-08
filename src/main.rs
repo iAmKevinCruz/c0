@@ -1055,8 +1055,13 @@ async fn main() -> Result<()> {
                     "hermes" => {
                         sessions::import_hermes_sessions(force).await?;
                     }
+                    "hermes-db" => {
+                        sessions::import_hermes_db_sessions(force).await?;
+                    }
                     other => {
-                        anyhow::bail!("Unknown import source '{other}'. Supported sources: hermes");
+                        anyhow::bail!(
+                            "Unknown import source '{other}'. Supported sources: hermes, hermes-db"
+                        );
                     }
                 }
                 return Ok(());

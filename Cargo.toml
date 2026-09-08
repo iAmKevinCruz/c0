@@ -14,7 +14,7 @@ authors = ["Douglas Jordan"]
 [features]
 default = []
 # Optional: index and semantically search your Claude Code session transcripts.
-sessions = []
+sessions = ["dep:rusqlite"]
 
 [dependencies]
 neo4rs = "0.8"
@@ -31,6 +31,13 @@ reqwest = { version = "0.13", features = ["json"] }
 regex = "1"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+# Read-only ingest of Hermes agent SQLite session stores (`state.db`). Behind
+# the `sessions` feature; `bundled` compiles SQLite in so no system lib is
+# needed.
+rusqlite = { version = "0.32", features = ["bundled"], optional = true }
+
+[dev-dependencies]
+tempfile = "3"
 
 [lints.rust]
 unsafe_code = "forbid"

@@ -27,6 +27,53 @@ pub struct GlobalConfig {
     pub claude: ClaudeConfig,
     #[serde(default)]
     pub extraction: ExtractionSettings,
+    #[serde(default)]
+    pub sessions: SessionsSettings,
+}
+
+/// `[sessions]`: knobs for the `c0 sessions import --from hermes-db` adapter,
+/// which ingests Hermes agent SQLite session stores (`state.db`) directly.
+///
+/// - `allowed_sources` filters which session `source` values are ingested
+///   (e.g. skip `cron`/`api` noise; keep interactive harnesses).
+/// - `hermes_db_root` overrides where the adapter looks for `state.db`
+///   (`None` → `~/.hermes`).
+/// - `allowed_profiles` is an ALLOW-LIST of Hermes profiles to ingest. Only
+///   the default profile ships enabled; other profiles (e.g. `rosie`) are
+///   opt-in by adding their name here. A profile absent from this list is
+///   NEVER ingested.
+#[derive(Debug, Deserialize, Clone)]
+pub struct SessionsSettings {
+    #[serde(default = "default_allowed_sources")]
+    pub allowed_sources: Vec<String>,
+    #[serde(default)]
+    pub hermes_db_root: Option<PathBuf>,
+    #[serde(default = "default_allowed_profiles")]
+    pub allowed_profiles: Vec<String>,
+}
+
+impl Default for SessionsSettings {
+    fn default() -> Self {
+        Self {
+            allowed_sources: default_allowed_sources(),
+            hermes_db_root: None,
+            allowed_profiles: default_allowed_profiles(),
+        }
+    }
+}
+
+fn default_allowed_sources() -> Vec<String> {
+    vec![
+        "tui".to_string(),
+        "cli".to_string(),
+        "telegram".to_string(),
+        "webui".to_string(),
+        "desktop".to_string(),
+    ]
+}
+
+fn default_allowed_profiles() -> Vec<String> {
+    vec!["default".to_string()]
 }
 
 #[derive(Debug, Deserialize, Clone)]
@@ -438,6 +485,14 @@ impl ExtractionConfig {
     }
 }
 
+impl SessionsSettings {
+    /// Load the `[sessions]` sub-table from the global c0 config, falling back
+    /// to defaults when the file or the sub-table is absent.
+    pub fn load() -> Self {
+        load_global_config().sessions
+    }
+}
+
 fn load_global_config() -> GlobalConfig {
     let config_path = dirs::home_dir().map_or_else(
         || PathBuf::from(".c0/config.toml"),
@@ -456,6 +511,7 @@ fn load_global_config() -> GlobalConfig {
         semantic: SemanticSettings::default(),
         claude: ClaudeConfig::default(),
         extraction: ExtractionSettings::default(),
+        sessions: SessionsSettings::default(),
     }
 }
 
