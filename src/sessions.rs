@@ -649,7 +649,13 @@ fn save_turns_state(state: &TurnsState) -> Result<()> {
         std::fs::create_dir_all(parent)?;
     }
     let content = serde_json::to_string_pretty(state)?;
-    std::fs::write(path, content)?;
+    // Atomic write: serialize to a sibling temp file then rename over the
+    // target. This makes incremental per-session persistence crash-safe — a
+    // process killed mid-write can never leave a truncated/corrupt
+    // turns-state.json (which every import adapter reads on startup).
+    let tmp = path.with_extension("json.tmp");
+    std::fs::write(&tmp, content)?;
+    std::fs::rename(&tmp, &path)?;
     Ok(())
 }
 
@@ -2219,7 +2225,7 @@ pub async fn import_hermes_db_sessions(force: bool) -> Result<ExtractStats> {
         };
 
         let dir_key = format!("hermes-db:{}", db_path.display());
-        let dir_state = state.dirs.entry(dir_key).or_default();
+        state.dirs.entry(dir_key.clone()).or_default();
 
         for session_row in &session_rows {
             if !hermes_db_source_allowed(&session_row.source, &settings.allowed_sources) {
@@ -2235,7 +2241,11 @@ pub async fn import_hermes_db_sessions(force: bool) -> Result<ExtractStats> {
                     continue;
                 }
             };
-            let stored_max = dir_state.sessions.get(&session_id).copied();
+            let stored_max = state
+                .dirs
+                .get(&dir_key)
+                .and_then(|d| d.sessions.get(&session_id))
+                .copied();
 
             if hermes_db_dedupe_skip(stored_max, current_max, force) {
                 stats.sessions_skipped += 1;
@@ -2265,7 +2275,19 @@ pub async fn import_hermes_db_sessions(force: bool) -> Result<ExtractStats> {
                 Ok(()) => {
                     stats.sessions_extracted += 1;
                     if let Some(m) = current_max {
-                        dir_state.sessions.insert(session_id, m);
+                        if let Some(d) = state.dirs.get_mut(&dir_key) {
+                            d.sessions.insert(session_id, m);
+                        }
+                        // Persist the watermark after EVERY successful session
+                        // write, not just at end-of-run. A long backlog killed
+                        // partway (SIGTERM/SIGKILL, timer collision, reboot)
+                        // then keeps all completed sessions on the next run
+                        // instead of re-importing from zero. The write is
+                        // atomic (temp + rename), so the frequent saves can't
+                        // corrupt turns-state.json.
+                        if let Err(e) = save_turns_state(&state) {
+                            eprintln!("  warn: failed to persist turns-state: {e}");
+                        }
                     }
                     println!("✓");
                 }
